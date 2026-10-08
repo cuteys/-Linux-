@@ -482,9 +482,11 @@ EOF
   # 追加到历史日志
   cat "$tmp_apply" >>"$log" 2>/dev/null || true
   local fail_count
-  fail_count=$(grep -cE 'cannot stat|No such file|Invalid argument|permission denied|unknown key' "$tmp_apply" 2>/dev/null || echo 0)
+  fail_count=$(grep -cE 'cannot stat|No such file|Invalid argument|permission denied|unknown key' "$tmp_apply" 2>/dev/null) || fail_count=0
+  fail_count=$(echo "$fail_count" | head -1 | tr -dc '0-9')
+  fail_count=${fail_count:-0}
   rm -f "$tmp_apply" 2>/dev/null || true
-  if [[ "${fail_count:-0}" -gt 0 ]]; then
+  if (( fail_count > 0 )); then
     warn "部分 sysctl 参数未生效（共 ${fail_count} 行），详见 $log"
   fi
 
