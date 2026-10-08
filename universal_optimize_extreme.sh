@@ -21,7 +21,7 @@
 
 set -Eeuo pipefail
 
-VERSION="2.0.1-extreme"
+VERSION="2.0.2-extreme"
 
 # 统一错误处理：捕获未预期错误行号与退出码，给出可排查的提示
 _err_trap() {
@@ -52,6 +52,8 @@ IRQPIN_UNIT="/etc/systemd/system/extreme-irqpin@.service"
 QDISC_UNIT="/etc/systemd/system/extreme-qdisc@.service"
 HEALTH_UNIT="/etc/systemd/system/extreme-health.service"
 ENV_FILE="/etc/default/extreme-optimize"
+# systemd 单元引号不可跨行，ExecStart 内嵌多行脚本必然解析失败；脚本体一律外置到此目录
+HOOKS_DIR="/usr/local/lib/extreme-optimize"
 HAS_SYSTEMD=0
 TOTAL_MEM_KB=0
 TOTAL_MEM_MB=0
@@ -542,6 +544,42 @@ apply_offload_unit() {
   fi
 
   if [[ $HAS_SYSTEMD -eq 1 ]]; then
+    mkdir -p "$HOOKS_DIR"
+    cat >"${HOOKS_DIR}/offload.sh" <<'HOOK'
+#!/bin/bash
+# 关闭网卡 offload 并增大 ring buffer；接口名由单元以 %i 传入
+IF="${1:?usage: offload.sh <iface>}"
+ET=$(command -v ethtool || echo /usr/sbin/ethtool)
+if ! command -v ethtool >/dev/null 2>&1 && [[ ! -x "$ET" ]]; then
+  echo "[offload] ethtool 不存在，跳过"
+  exit 0
+fi
+
+# 基础 offload 关闭
+$ET -K "$IF" gro off 2>/dev/null || true
+$ET -K "$IF" gso off 2>/dev/null || true
+$ET -K "$IF" tso off 2>/dev/null || true
+$ET -K "$IF" lro off 2>/dev/null || true
+$ET -K "$IF" sg off 2>/dev/null || true
+
+# 高级 offload 关闭
+$ET -K "$IF" rx-gro-hw off 2>/dev/null || true
+$ET -K "$IF" rx-udp-gro-forwarding off 2>/dev/null || true
+$ET -K "$IF" tx-gso-partial off 2>/dev/null || true
+$ET -K "$IF" tx-gre-segmentation off 2>/dev/null || true
+$ET -K "$IF" tx-gre-csum-segmentation off 2>/dev/null || true
+$ET -K "$IF" tx-ipxip4-segmentation off 2>/dev/null || true
+$ET -K "$IF" tx-ipxip6-segmentation off 2>/dev/null || true
+$ET -K "$IF" tx-udp_tnl-segmentation off 2>/dev/null || true
+$ET -K "$IF" tx-udp_tnl-csum-segmentation off 2>/dev/null || true
+
+# 增大 ring buffer (如果支持)
+$ET -G "$IF" rx 4096 tx 4096 2>/dev/null || true
+
+echo "[offload] 已关闭 $IF 的 offload 特性"
+HOOK
+    chmod 755 "${HOOKS_DIR}/offload.sh"
+    # heredoc 保持 quoted 防止 $ 提前展开，HOOKS_DIR 以占位符事后注入
     cat >"$OFFLOAD_UNIT" <<'UNIT'
 [Unit]
 Description=Extreme Optimize: Disable NIC offloads for %i
@@ -555,41 +593,13 @@ Type=oneshot
 # 等待链路 UP (最长 10 秒)
 ExecStartPre=/bin/sh -c 'for i in $(seq 1 20); do ip link show %i 2>/dev/null | grep -q "state UP" && exit 0; sleep 0.5; done; exit 0'
 # 关闭所有可能的 offload 特性
-ExecStart=-/bin/bash -lc '
-  ET=$(command -v ethtool || echo /usr/sbin/ethtool)
-  if ! command -v ethtool >/dev/null 2>&1 && [[ ! -x "$ET" ]]; then
-    echo "[offload] ethtool 不存在，跳过"
-    exit 0
-  fi
-  
-  # 基础 offload 关闭
-  $ET -K %i gro off 2>/dev/null || true
-  $ET -K %i gso off 2>/dev/null || true
-  $ET -K %i tso off 2>/dev/null || true
-  $ET -K %i lro off 2>/dev/null || true
-  $ET -K %i sg off 2>/dev/null || true
-  
-  # 高级 offload 关闭
-  $ET -K %i rx-gro-hw off 2>/dev/null || true
-  $ET -K %i rx-udp-gro-forwarding off 2>/dev/null || true
-  $ET -K %i tx-gso-partial off 2>/dev/null || true
-  $ET -K %i tx-gre-segmentation off 2>/dev/null || true
-  $ET -K %i tx-gre-csum-segmentation off 2>/dev/null || true
-  $ET -K %i tx-ipxip4-segmentation off 2>/dev/null || true
-  $ET -K %i tx-ipxip6-segmentation off 2>/dev/null || true
-  $ET -K %i tx-udp_tnl-segmentation off 2>/dev/null || true
-  $ET -K %i tx-udp_tnl-csum-segmentation off 2>/dev/null || true
-  
-  # 增大 ring buffer (如果支持)
-  $ET -G %i rx 4096 tx 4096 2>/dev/null || true
-  
-  echo "[offload] 已关闭 %i 的 offload 特性"
-'
+ExecStart=-__HOOKS_DIR__/offload.sh %i
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+    sed -i "s|__HOOKS_DIR__|${HOOKS_DIR}|g" "$OFFLOAD_UNIT"
     systemctl daemon-reload || true
     systemctl enable "extreme-offload@${iface}.service" >/dev/null 2>&1 || true
     systemctl restart "extreme-offload@${iface}.service" >/dev/null 2>&1 || true
@@ -620,6 +630,27 @@ apply_qdisc_unit() {
   fi
 
   if [[ $HAS_SYSTEMD -eq 1 ]]; then
+    mkdir -p "$HOOKS_DIR"
+    cat >"${HOOKS_DIR}/qdisc.sh" <<'HOOK'
+#!/bin/bash
+# 为网卡配置 fq 队列调度 (BBR 推荐)；接口名由单元以 %i 传入
+IF="${1:?usage: qdisc.sh <iface>}"
+TC=$(command -v tc || echo /sbin/tc)
+if ! command -v tc >/dev/null 2>&1 && [[ ! -x "$TC" ]]; then
+  echo "[qdisc] tc 不存在，跳过"
+  exit 0
+fi
+
+# 删除现有 qdisc
+$TC qdisc del dev "$IF" root 2>/dev/null || true
+
+# 不限制速率，让 BBR 自己控制
+$TC qdisc add dev "$IF" root fq 2>/dev/null || \
+$TC qdisc add dev "$IF" root fq_codel 2>/dev/null || true
+
+echo "[qdisc] 已为 $IF 配置 fq/fq_codel 队列调度"
+HOOK
+    chmod 755 "${HOOKS_DIR}/qdisc.sh"
     cat >"$QDISC_UNIT" <<'UNIT'
 [Unit]
 Description=Extreme Optimize: Configure qdisc for %i
@@ -630,28 +661,13 @@ ConditionPathExists=/sys/class/net/%i
 
 [Service]
 Type=oneshot
-ExecStart=-/bin/bash -lc '
-  TC=$(command -v tc || echo /sbin/tc)
-  if ! command -v tc >/dev/null 2>&1 && [[ ! -x "$TC" ]]; then
-    echo "[qdisc] tc 不存在，跳过"
-    exit 0
-  fi
-  
-  # 删除现有 qdisc
-  $TC qdisc del dev %i root 2>/dev/null || true
-  
-  # 设置 fq 队列调度 (BBR 推荐)
-  # 注意: 不限制速率，让 BBR 自己控制
-  $TC qdisc add dev %i root fq 2>/dev/null || \
-  $TC qdisc add dev %i root fq_codel 2>/dev/null || true
-  
-  echo "[qdisc] 已为 %i 配置 fq/fq_codel 队列调度"
-'
+ExecStart=-__HOOKS_DIR__/qdisc.sh %i
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+    sed -i "s|__HOOKS_DIR__|${HOOKS_DIR}|g" "$QDISC_UNIT"
     systemctl daemon-reload || true
     systemctl enable "extreme-qdisc@${iface}.service" >/dev/null 2>&1 || true
     systemctl restart "extreme-qdisc@${iface}.service" >/dev/null 2>&1 || true
@@ -714,6 +730,32 @@ apply_irqpin_unit() {
   fi
 
   if [[ $HAS_SYSTEMD -eq 1 ]]; then
+    mkdir -p "$HOOKS_DIR"
+    cat >"${HOOKS_DIR}/irqpin.sh" <<'HOOK'
+#!/bin/bash
+# 将网卡 IRQ 绑定到 CPU：主 IRQ 固定 CPU0，MSI IRQ 轮询分布；接口名由单元以 %i 传入
+IF="${1:?usage: irqpin.sh <iface>}"
+CPU_COUNT=$(nproc 2>/dev/null || echo 1)
+
+main_irq=$(cat /sys/class/net/$IF/device/irq 2>/dev/null || true)
+if [[ -n "$main_irq" && -w /proc/irq/$main_irq/smp_affinity ]]; then
+  echo 1 > /proc/irq/$main_irq/smp_affinity 2>/dev/null && \
+    echo "[irq] 主 IRQ $main_irq -> CPU0"
+fi
+
+idx=0
+for f in /sys/class/net/$IF/device/msi_irqs/*; do
+  [[ -f "$f" ]] || continue
+  irq=$(basename "$f")
+  if [[ -w /proc/irq/$irq/smp_affinity ]]; then
+    cpu_mask=$(( 1 << (idx % CPU_COUNT) ))
+    printf "%x\n" "$cpu_mask" > /proc/irq/$irq/smp_affinity 2>/dev/null
+    idx=$((idx + 1))
+  fi
+done
+exit 0
+HOOK
+    chmod 755 "${HOOKS_DIR}/irqpin.sh"
     cat >"$IRQPIN_UNIT" <<'UNIT'
 [Unit]
 Description=Extreme Optimize: Pin NIC IRQs for %i
@@ -723,33 +765,13 @@ ConditionPathExists=/sys/class/net/%i
 
 [Service]
 Type=oneshot
-ExecStart=-/bin/bash -lc '
-  IF="%i"
-  CPU_COUNT=$(nproc 2>/dev/null || echo 1)
-  
-  main_irq=$(cat /sys/class/net/$IF/device/irq 2>/dev/null || true)
-  if [[ -n "$main_irq" && -w /proc/irq/$main_irq/smp_affinity ]]; then
-    echo 1 > /proc/irq/$main_irq/smp_affinity 2>/dev/null && \
-      echo "[irq] 主 IRQ $main_irq -> CPU0"
-  fi
-
-  idx=0
-  for f in /sys/class/net/$IF/device/msi_irqs/*; do
-    [[ -f "$f" ]] || continue
-    irq=$(basename "$f")
-    if [[ -w /proc/irq/$irq/smp_affinity ]]; then
-      cpu_mask=$(( 1 << (idx % CPU_COUNT) ))
-      printf "%x\n" "$cpu_mask" > /proc/irq/$irq/smp_affinity 2>/dev/null
-      idx=$((idx + 1))
-    fi
-  done
-  exit 0
-'
+ExecStart=-__HOOKS_DIR__/irqpin.sh %i
 RemainAfterExit=yes
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+    sed -i "s|__HOOKS_DIR__|${HOOKS_DIR}|g" "$IRQPIN_UNIT"
     systemctl daemon-reload || true
     systemctl enable "extreme-irqpin@${iface}.service" >/dev/null 2>&1 || true
     systemctl restart "extreme-irqpin@${iface}.service" >/dev/null 2>&1 || true
@@ -774,6 +796,47 @@ VERSION="${VERSION}"
 EOF
 
   if [[ $HAS_SYSTEMD -eq 1 ]]; then
+    mkdir -p "$HOOKS_DIR"
+    cat >"${HOOKS_DIR}/health.sh" <<'HOOK'
+#!/bin/bash
+# 开机自检报告：汇总 offload/qdisc/irqpin 服务状态与内核网络参数
+source /etc/default/extreme-optimize 2>/dev/null || true
+IF="${IFACE:-$(ip -o route get 1.1.1.1 2>/dev/null | awk '/dev/ {for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')}"
+ET=$(command -v ethtool || echo /usr/sbin/ethtool)
+
+echo "=============================================="
+echo "  Extreme Optimize 自检报告"
+echo "  时间: $(date "+%F %T")"
+echo "  版本: ${VERSION:-unknown}"
+echo "=============================================="
+echo ""
+
+echo "[服务状态]"
+systemctl is-active "extreme-offload@${IF}.service" 2>/dev/null && echo "  offload: ✓ active" || echo "  offload: ✗ inactive"
+systemctl is-active "extreme-qdisc@${IF}.service" 2>/dev/null && echo "  qdisc  : ✓ active" || echo "  qdisc  : ✗ inactive"
+systemctl is-active "extreme-irqpin@${IF}.service" 2>/dev/null && echo "  irqpin : ✓ active" || echo "  irqpin : ✗ inactive/ignored"
+echo ""
+
+echo "[拥塞控制]"
+echo "  算法: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
+echo "  qdisc: $(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)"
+echo ""
+
+echo "[缓冲区设置]"
+echo "  rmem_max: $(sysctl -n net.core.rmem_max 2>/dev/null || echo unknown)"
+echo "  wmem_max: $(sysctl -n net.core.wmem_max 2>/dev/null || echo unknown)"
+echo "  tcp_rmem: $(sysctl -n net.ipv4.tcp_rmem 2>/dev/null || echo unknown)"
+echo "  tcp_wmem: $(sysctl -n net.ipv4.tcp_wmem 2>/dev/null || echo unknown)"
+echo ""
+
+if [[ -x "$ET" && -n "$IF" ]]; then
+  echo "[网卡 Offload 状态: $IF]"
+  $ET -k "$IF" 2>/dev/null | grep -E "^(generic-receive-offload|generic-segmentation-offload|tcp-segmentation-offload|large-receive-offload):" | head -10 || true
+fi
+echo ""
+echo "=============================================="
+HOOK
+    chmod 755 "${HOOKS_DIR}/health.sh"
     cat >"$HEALTH_UNIT" <<'UNIT'
 [Unit]
 Description=Extreme Optimize: Boot health report
@@ -782,47 +845,12 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -lc '
-  source /etc/default/extreme-optimize 2>/dev/null || true
-  IF="${IFACE:-$(ip -o route get 1.1.1.1 2>/dev/null | awk "/dev/ {for(i=1;i<=NF;i++) if(\$i==\"dev\"){print \$(i+1); exit}}")}"
-  ET=$(command -v ethtool || echo /usr/sbin/ethtool)
-  
-  echo "=============================================="
-  echo "  Extreme Optimize 自检报告"
-  echo "  时间: $(date "+%F %T")"
-  echo "  版本: ${VERSION:-unknown}"
-  echo "=============================================="
-  echo ""
-  
-  echo "[服务状态]"
-  systemctl is-active "extreme-offload@${IF}.service" 2>/dev/null && echo "  offload: ✓ active" || echo "  offload: ✗ inactive"
-  systemctl is-active "extreme-qdisc@${IF}.service" 2>/dev/null && echo "  qdisc  : ✓ active" || echo "  qdisc  : ✗ inactive"
-  systemctl is-active "extreme-irqpin@${IF}.service" 2>/dev/null && echo "  irqpin : ✓ active" || echo "  irqpin : ✗ inactive/ignored"
-  echo ""
-  
-  echo "[拥塞控制]"
-  echo "  算法: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo unknown)"
-  echo "  qdisc: $(sysctl -n net.core.default_qdisc 2>/dev/null || echo unknown)"
-  echo ""
-  
-  echo "[缓冲区设置]"
-  echo "  rmem_max: $(sysctl -n net.core.rmem_max 2>/dev/null || echo unknown)"
-  echo "  wmem_max: $(sysctl -n net.core.wmem_max 2>/dev/null || echo unknown)"
-  echo "  tcp_rmem: $(sysctl -n net.ipv4.tcp_rmem 2>/dev/null || echo unknown)"
-  echo "  tcp_wmem: $(sysctl -n net.ipv4.tcp_wmem 2>/dev/null || echo unknown)"
-  echo ""
-  
-  if [[ -x "$ET" && -n "$IF" ]]; then
-    echo "[网卡 Offload 状态: $IF]"
-    $ET -k "$IF" 2>/dev/null | grep -E "^(generic-receive-offload|generic-segmentation-offload|tcp-segmentation-offload|large-receive-offload):" | head -10 || true
-  fi
-  echo ""
-  echo "=============================================="
-'
+ExecStart=__HOOKS_DIR__/health.sh
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+    sed -i "s|__HOOKS_DIR__|${HOOKS_DIR}|g" "$HEALTH_UNIT"
     systemctl daemon-reload || true
     systemctl enable extreme-health.service >/dev/null 2>&1 || true
     ok "健康自检服务已配置"
@@ -995,6 +1023,9 @@ repair_missing() {
     [[ -f "$QDISC_UNIT" ]] || { warn "qdisc 服务缺失，重新生成"; apply_qdisc_unit "$IFACE"; }
     [[ -f "$IRQPIN_UNIT" ]] || { warn "irqpin 服务缺失，重新生成"; apply_irqpin_unit "$IFACE"; }
     [[ -f "$HEALTH_UNIT" ]] || { warn "health 服务缺失，重新生成"; apply_health_unit; }
+    for h in offload qdisc irqpin health; do
+      [[ -x "${HOOKS_DIR}/${h}.sh" ]] || { warn "hook 脚本缺失: ${h}.sh，重新生成"; "apply_${h}_unit" "${IFACE}"; }
+    done
   fi
   
   ok "缺失项检查完成"
@@ -1018,6 +1049,7 @@ uninstall() {
         "$IRQPIN_UNIT" \
         "$HEALTH_UNIT" \
         "$ENV_FILE"
+  rm -rf "$HOOKS_DIR"
   
   sysctl --system >/dev/null 2>&1 || true
   
