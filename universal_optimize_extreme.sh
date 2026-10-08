@@ -1131,6 +1131,12 @@ case "$ACTION" in
       apply_offload_unit "$IFACE"
     else
       info "保留网卡 offload（推荐）。如需关闭，设置 EXTREME_OFFLOAD=0 bash $0 apply"
+      # 清理历史遗留的 offload 单元（避免旧版坏单元在保留模式下持续触发 systemd 语法告警）
+      if [[ $HAS_SYSTEMD -eq 1 && -f "$OFFLOAD_UNIT" ]]; then
+        systemctl disable --now "extreme-offload@${IFACE}.service" "extreme-offload@*.service" 2>/dev/null || true
+        rm -f "$OFFLOAD_UNIT" "${HOOKS_DIR}/offload.sh"
+        systemctl daemon-reload 2>/dev/null || true
+      fi
     fi
     apply_qdisc_unit "$IFACE"
     apply_irqpin_unit "$IFACE"
