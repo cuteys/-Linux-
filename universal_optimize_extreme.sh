@@ -460,6 +460,11 @@ net.ipv4.conf.default.send_redirects = 0
 # 禁用源路由
 net.ipv4.conf.all.accept_source_route = 0
 net.ipv4.conf.default.accept_source_route = 0
+
+# Docker 网桥依赖 IP 转发，缺失会导致 dockerd 拒绝启动
+net.ipv4.ip_forward = 1
+net.ipv6.conf.all.forwarding = 1
+net.ipv6.conf.default.forwarding = 1
 EOF
 
   # 运行态注入
